@@ -1,0 +1,263 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# ==============================================================================
+# [Linux 6.18 LTS 분석] kernel/Kconfig.preempt
+# ==============================================================================
+# 커널 선점 모델(Preemption Model)을 정의하는 Kconfig 진입점.
+# 커널 모드(시스템 콜 등)에서 실행 중인 태스크를 언제 강제 교체(선점)할 수 있는지를
+# 결정하며, Linux 6.12 이후 메인라인에 통합된 CONFIG_PREEMPT_RT의 최상위 분기점 역할을 한다.
+# ==============================================================================
+
+# [빌드 타임 내부 심볼]
+# 아래 *_BUILD 옵션들은 사용자가 직접 선택하는 메뉴가 아니라,
+# PREEMPT_DYNAMIC(부팅 시 동적 선택)을 쓰지 않을 때 컴파일 타임에 선점 방식을 고정하기 위해
+# 아래 choice 블록에서 자동으로 select 되는 내부 플래그입니다.
+config PREEMPT_NONE_BUILD
+	bool
+
+config PREEMPT_VOLUNTARY_BUILD
+	bool
+
+config PREEMPT_BUILD
+	bool
+	# 커널 선점 인프라 활성화 -> 아래 config PREEMPTION -> PREEMPT_COUNT로 이어짐
+	select PREEMPTION
+	# 선점 가능 커널에서는 spin_unlock() 시점에 선점 여부를 체크해야 하므로
+	# 아키텍처 전용 인라인 언락이 없다면 언락 함수를 인라인하지 않고 함수 호출로 통일함
+	select UNINLINE_SPIN_UNLOCK if !ARCH_INLINE_SPIN_UNLOCK
+
+# 아키텍처가 PREEMPT_LAZY(스케줄러 주도 지연 선점)를 지원하는지 표시하는 플래그
+config ARCH_HAS_PREEMPT_LAZY
+	bool
+
+# ------------------------------------------------------------------------------
+# [선점 모델 선택 (choice)]
+# 과거와 달리 PREEMPT_RT는 이 choice 블록 안에 들어있지 않고 밖에 별도로 선언됩니다.
+# 대신 PREEMPT_RT를 켜면 PREEMPT_NONE과 PREEMPT_VOLUNTARY가 비활성화(`depends on !PREEMPT_RT`)되어
+# 자동으로 PREEMPT 또는 PREEMPT_LAZY만 선택할 수 있게 됩니다.
+# ------------------------------------------------------------------------------
+choice
+	prompt "Preemption Model"
+	default PREEMPT_NONE
+
+# [모델 1] 비선점 (서버용)
+# - 커널 모드에서는 기본적으로 선점하지 않음 -> 컨텍스트 스위칭 최소화, Throughput 최대화.
+# - 지연 시간(Latency) 보장 없음 -> Real-Time과 완전 정반대 방향.
+config PREEMPT_NONE
+	bool "No Forced Preemption (Server)"
+	depends on !PREEMPT_RT  # RT 커널에서는 선택 불가
+	select PREEMPT_NONE_BUILD if !PREEMPT_DYNAMIC
+	help
+	  This is the traditional Linux preemption model, geared towards
+	  throughput. It will still provide good latencies most of the
+	  time, but there are no guarantees and occasional longer delays
+	  are possible.
+
+	  Select this option if you are building a kernel for a server or
+	  scientific/computation system, or if you want to maximize the
+	  raw processing power of the kernel, irrespective of scheduling
+	  latencies.
+
+# [모델 2] 자발적 선점 (일반 데스크톱용)
+# - 커널 코드 곳곳에 개발자가 심어둔 명시적 선점 지점(cond_resched() / might_resched())에서만
+#   혹시 스스로보다 급한 테스크가 기다리는지 확인하고 자발적으로 CPU를 양보함.
+# - 명시적 지점이 없는 긴 커널 루프에서는 여전히 지연 발생 가능.
+config PREEMPT_VOLUNTARY
+	bool "Voluntary Kernel Preemption (Desktop)"
+	depends on !ARCH_NO_PREEMPT
+	depends on !PREEMPT_RT  # RT 커널에서는 선택 불가
+	select PREEMPT_VOLUNTARY_BUILD if !PREEMPT_DYNAMIC
+	help
+	  This option reduces the latency of the kernel by adding more
+	  "explicit preemption points" to the kernel code. These new
+	  preemption points have been selected to reduce the maximum
+	  latency of rescheduling, providing faster application reactions,
+	  at the cost of slightly lower throughput.
+
+	  This allows reaction to interactive events by allowing a
+	  low priority process to voluntarily preempt itself even if it
+	  is in kernel mode executing a system call. This allows
+	  applications to run more 'smoothly' even when the system is
+	  under load.
+
+	  Select this if you are building a kernel for a desktop system.
+
+# [모델 3] 선점 가능 커널 (저지연 데스크톱/임베디드용)
+# - 임계구역(spinlock 보유 중, IRQ/SoftIRQ 컨텍스트, preempt_disable 구간)만 제외하면
+#   커널 모드 실행 중에도 언제든 강제(비자발적) 선점 가능.
+# - 단, 일반 커널에서는 spinlock/IRQ/SoftIRQ가 여전히 비선점이므로 "수 ms" 수준의 지연만 보장하며
+#   하드/결정론적 RT(수십 us 수준 상한 보장)에는 부족함 -> 이것을 해결하는 것이 PREEMPT_RT
+config PREEMPT
+	bool "Preemptible Kernel (Low-Latency Desktop)"
+	depends on !ARCH_NO_PREEMPT
+	select PREEMPT_BUILD if !PREEMPT_DYNAMIC
+	help
+	  This option reduces the latency of the kernel by making
+	  all kernel code (that is not executing in a critical section)
+	  preemptible.  This allows reaction to interactive events by
+	  permitting a low priority process to be preempted involuntarily
+	  even if it is in kernel mode executing a system call and would
+	  otherwise not be about to reach a natural preemption point.
+	  This allows applications to run more 'smoothly' even when the
+	  system is under load, at the cost of slightly lower throughput
+	  and a slight runtime overhead to kernel code.
+
+	  Select this if you are building a kernel for a desktop or
+	  embedded system with latency requirements in the milliseconds
+	  range.
+
+# [모델 4] 스케줄러 주도 지연 선점 (Linux 6.13+ 도입, 6.18 LTS 포함)
+# - 기본 구조는 PREEMPT와 동일하지만, 일반 태스크(SCHED_NORMAL)끼리는 즉시 선점하지 않고
+#   틱/안전 지점까지 약간 늦춰서(lazy) 락 보유자 선점(lock holder preemption)을 줄이고 성능을 회복함.
+# - 반면 RT 태스크(SCHED_FIFO/RR/DEADLINE)가 깨어나면 지연 없이 즉시 선점함
+# - 따라서 PREEMPT_RT와 함께 조합해도 RT 결정론을 해치지 않으면서 전체 처리량을 높일 수 있음.
+config PREEMPT_LAZY
+	bool "Scheduler controlled preemption model"
+	depends on !ARCH_NO_PREEMPT
+	depends on ARCH_HAS_PREEMPT_LAZY
+	select PREEMPT_BUILD if !PREEMPT_DYNAMIC
+	help
+	  This option provides a scheduler driven preemption model that
+	  is fundamentally similar to full preemption, but is less
+	  eager to preempt SCHED_NORMAL tasks in an attempt to
+	  reduce lock holder preemption and recover some of the performance
+	  gains seen from using Voluntary preemption.
+
+endchoice
+
+# ==============================================================================
+# [핵심] CONFIG_PREEMPT_RT — 완전 선점 가능 커널 (Real-Time)
+# ==============================================================================
+# 이 옵션이 활성화되면 커널 전역의 `#ifdef CONFIG_PREEMPT_RT` 및 `IS_ENABLED(CONFIG_PREEMPT_RT)`
+# 분기를 통해 Real-Time Determinism을 저해하는 비선점 경로들을 구조적으로 재편한다:
+#
+#   1. 락 변환: spinlock_t / rwlock_t -> 선점 가능한 sleeping lock(rt_mutex 기반)으로 교체
+#   2. 우선순위 역전 방지: rt_mutex의 Priority Inheritance(PI)로 락 보유자 우선순위 상속
+#   3. 인터럽트 스레드화: 대부분의 하드웨어 IRQ 핸들러를 스케줄링 가능한 커널 스레드로 강제 전환
+#   4. 비선점 구간 해체: SoftIRQ 선점 가능화 및 per-CPU local_lock_t 기반 직렬화
+#
+# 결과적으로 entry 코드, 스케줄러 코어, 극소수 저수준 IRQ(raw_spinlock 보호 영역)를 제외한
+# 커널의 거의 모든 실행 컨텍스트가 스케줄러의 우선순위 통제 아래로 들어오도록함.
+# ==============================================================================
+config PREEMPT_RT
+	bool "Fully Preemptible Kernel (Real-Time)"
+	# EXPERT 설정 + 해당 아키텍처(x86, arm64, riscv 등)의 RT 지원 + 컴파일 테스트가 아닐 때만 허용
+	depends on EXPERT && ARCH_SUPPORTS_RT && !COMPILE_TEST
+	# RT 커널은 반드시 선점 인프라(PREEMPTION -> PREEMPT_COUNT)를 활성화함
+	select PREEMPTION
+	help
+	  This option turns the kernel into a real-time kernel by replacing
+	  various locking primitives (spinlocks, rwlocks, etc.) with
+	  preemptible priority-inheritance aware variants, enforcing
+	  interrupt threading and introducing mechanisms to break up long
+	  non-preemptible sections. This makes the kernel, except for very
+	  low level and critical code paths (entry code, scheduler, low
+	  level interrupt handling) fully preemptible and brings most
+	  execution contexts under scheduler control.
+
+	  Select this if you are building a kernel for systems which
+	  require real-time guarantees.
+
+# [SoftIRQ 동기화 레거시 호환 스위치 — Linux 6.12 vs 6.18 변화 포인트]
+# - Linux 6.12 PREEMPT_RT에서는 local_bh_disable() 진입 시 CPU당 단일 `local_lock(&softirq_ctrl.lock)`을
+#   획득해 해당 CPU의 모든 BH/SoftIRQ 구간을 한꺼번에 직렬화했음(help 문구의 "per-CPU BKL").
+# - 이후 각 서브시스템이 자체 세분화된 per-CPU local_lock_t를 갖추면서, 6.18 기본값(=n)에서는
+#   local_bh_disable()이 softirq_ctrl.lock을 잡지 않고 migrate_disable()만 수행하도록 진화했다.
+# - 선점 가능한 SoftIRQ 경로에서 회귀/버그가 의심될 때 6.12 방식(softirq_ctrl.lock 직렬화)으로
+#   되돌려 비교 검증하기 위한 테스트용 스위치.
+config PREEMPT_RT_NEEDS_BH_LOCK
+	bool "Enforce softirq synchronisation on PREEMPT_RT"
+	depends on PREEMPT_RT
+	help
+	  Enforce synchronisation across the softirqs context. On PREEMPT_RT
+	  the softirq is preemptible. This enforces the same per-CPU BLK
+	  semantic non-PREEMPT_RT builds have. This should not be needed
+	  because per-CPU locks were added to avoid the per-CPU BKL.
+
+	  This switch provides the old behaviour for testing reasons. Select
+	  this if you suspect an error with preemptible softirq and want test
+	  the old synchronized behaviour.
+
+# [선점 카운터 인프라]
+# - 각 태스크(또는 CPU)가 현재 "선점 금지 중인가? (preempt_disable 중첩 횟수, hardirq/softirq 여부)"를
+#   비트마스크 카운터(`preempt_count`)로 추적함.
+# - 이 값이 0일 때만 스케줄러가 해당 태스크를 안전하게 선점할 수 있음.
+config PREEMPT_COUNT
+       bool
+
+config PREEMPTION
+       bool
+       select PREEMPT_COUNT
+
+# [부팅 시 동적 선점 모델 전환]
+# - 배포판처럼 하나의 커널 바이너리로 부팅 파라미터(`preempt=none|voluntary|full|lazy`)에 따라
+#   선점 모델을 바꾸고 싶을 때 사용 (Static Call / Jump Label로 런타임 오버헤드 최소화).
+config PREEMPT_DYNAMIC
+	bool "Preemption behaviour defined on boot"
+	depends on HAVE_PREEMPT_DYNAMIC
+	select JUMP_LABEL if HAVE_PREEMPT_DYNAMIC_KEY
+	select PREEMPT_BUILD
+	default y if HAVE_PREEMPT_DYNAMIC_CALL
+	help
+	  This option allows to define the preemption model on the kernel
+	  command line parameter and thus override the default preemption
+	  model defined during compile time.
+
+	  The feature is primarily interesting for Linux distributions which
+	  provide a pre-built kernel binary to reduce the number of kernel
+	  flavors they offer while still offering different usecases.
+
+	  The runtime overhead is negligible with HAVE_STATIC_CALL_INLINE enabled
+	  but if runtime patching is not available for the specific architecture
+	  then the potential overhead should be considered.
+
+	  Interesting if you want the same pre-built kernel should be used for
+	  both Server and Desktop workloads.
+
+# [참고: 스케줄러 확장 옵션들 — PREEMPT_RT 핵심은 아니지만 같은 파일에 위치]
+# - SCHED_CORE: SMT(하이퍼스레딩) 코어 간 같은 그룹 태스크만 동시 실행하도록 제어 (보안/간섭 차단).
+# - SCHED_CLASS_EXT (sched_ext): eBPF로 사용자 정의 스케줄러 클래스를 구현하는 기능.
+config SCHED_CORE
+	bool "Core Scheduling for SMT"
+	depends on SCHED_SMT
+	help
+	  This option permits Core Scheduling, a means of coordinated task
+	  selection across SMT siblings. When enabled -- see
+	  prctl(PR_SCHED_CORE) -- task selection ensures that all SMT siblings
+	  will execute a task from the same 'core group', forcing idle when no
+	  matching task is found.
+
+	  Use of this feature includes:
+	   - mitigation of some (not all) SMT side channels;
+	   - limiting SMT interference to improve determinism and/or performance.
+
+	  SCHED_CORE is default disabled. When it is enabled and unused,
+	  which is the likely usage by Linux distributions, there should
+	  be no measurable impact on performance.
+
+config SCHED_CLASS_EXT
+	bool "Extensible Scheduling Class"
+	depends on BPF_SYSCALL && BPF_JIT && DEBUG_INFO_BTF
+	select STACKTRACE if STACKTRACE_SUPPORT
+	help
+	  This option enables a new scheduler class sched_ext (SCX), which
+	  allows scheduling policies to be implemented as BPF programs to
+	  achieve the following:
+
+	  - Ease of experimentation and exploration: Enabling rapid
+	    iteration of new scheduling policies.
+	  - Customization: Building application-specific schedulers which
+	    implement policies that are not applicable to general-purpose
+	    schedulers.
+	  - Rapid scheduler deployments: Non-disruptive swap outs of
+	    scheduling policies in production environments.
+
+	  sched_ext leverages BPF struct_ops feature to define a structure
+	  which exports function callbacks and flags to BPF programs that
+	  wish to implement scheduling policies. The struct_ops structure
+	  exported by sched_ext is struct sched_ext_ops, and is conceptually
+	  similar to struct sched_class.
+
+	  For more information:
+	    Documentation/scheduler/sched-ext.rst
+	    https://github.com/sched-ext/scx
