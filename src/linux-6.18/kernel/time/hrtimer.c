@@ -5,7 +5,7 @@
  * =============================================================================
  * High-Resolution Timer(hrtimer) 코어 구현부.
  *
- * [Day 1 분석 범위 — HARD vs SOFT 8개 클록 베이스 & 초기화 분류 규칙]
+ * [1. HARD vs SOFT 8개 클록 베이스 & 초기화 분류 규칙]
  *   1. active_bases 비트마스크(HRTIMER_ACTIVE_HARD=0x0F / HRTIMER_ACTIVE_SOFT=0xF0)로
  *      per-CPU 8개 클록 베이스를 HARD(0..3)와 SOFT(4..7)로 O(1) 구분.
  *   2. DEFINE_PER_CPU(hrtimer_bases)의 8개 clock_base 초기화 및 raw_spinlock_t 보호.
@@ -13,8 +13,16 @@
  *      조건으로 일반 hrtimer를 자동으로 SOFT 베이스(+HRTIMER_MAX_CLOCK_BASES/2)에 배치.
  *      (콜백 내 sleeping spinlock_t 호환성 보장 + 다수 타이머 만료 시 hardirq 지연 차단)
  *
- * [예정] Day 2: hrtimer_interrupt() vs hrtimer_run_softirq() 만료 실행 경로
- *        Day 3: __hrtimer_setup_sleeper() RT 자동 HARD 승격 & hrtimer_cancel() PI 대기
+ * [2. 만료 실행 경로 — hrtimer_interrupt() vs hrtimer_run_softirq()]
+ *   4. hrtimer_interrupt()(hardirq): SOFT 만료 시각 도달 시 softirq_activated=1 설정 후
+ *      raise_timer_softirq(HRTIMER_SOFTIRQ)로 ktimers/%u에 위임하고, hardirq 내에서는
+ *      HRTIMER_ACTIVE_HARD(0..3)만 즉시 실행.
+ *   5. softirq_activated 핸드셰이크: ktimers/%u가 아직 실행되기 전 남아 있는 만료 SOFT
+ *      타이머로 인한 무한 인터럽트 폭풍을 막기 위해 hrtimer_update_next_event()가 SOFT
+ *      베이스를 건너뛰고, hrtimer_run_softirq() 완료 시 0으로 내려 알람을 재프로그래밍.
+ *   6. __run_hrtimer()의 raw_spin_unlock_irqrestore(&cpu_base->lock, flags):
+ *      HARD(flags=IRQ OFF)와 SOFT(flags=IRQ ON, 스레드)가 같은 함수를 공유하면서도
+ *      SOFT 콜백은 IRQ ON + 선점/슬립 가능 상태로 안전하게 실행되는 핵심 메커니즘.
  * =============================================================================
  */
 /*
@@ -626,6 +634,16 @@ __hrtimer_get_next_event(struct hrtimer_cpu_base *cpu_base, unsigned int active_
 	return expires_next;
 }
 
+/*
+ * [다음 하드웨어 알람 시각 계산 — softirq_activated 무한 인터럽트 방어]
+ * hrtimer_interrupt()에서 만료된 SOFT 타이머를 ktimers/%u로 위임한 직후에는,
+ * ktimers/%u가 아직 스케줄링되기 전이므로 해당 SOFT 타이머가 clock_base[4..7]에
+ * 만료된 채로 남아 있다.
+ *
+ * 이때 softirq_activated == 1이면 SOFT 베이스 계산을 의도적으로 건너뛰고 HARD 베이스만
+ * 기준으로 다음 하드웨어 알람을 설정한다. 그렇지 않으면 이미 지난 SOFT 만료 시각 때문에
+ * 하드웨어 타이머 인터럽트가 무한 재발사되는 인터럽트 폭풍이 발생한다.
+ */
 static ktime_t hrtimer_update_next_event(struct hrtimer_cpu_base *cpu_base)
 {
 	ktime_t expires_next, soft = KTIME_MAX;
@@ -635,6 +653,7 @@ static ktime_t hrtimer_update_next_event(struct hrtimer_cpu_base *cpu_base)
 	 * soft bases. They will be handled in the already raised soft
 	 * interrupt.
 	 */
+	/* ktimers/%u가 처리 중(또는 대기 중)이 아닐 때만 SOFT 베이스의 최단 만료 시각을 갱신 */
 	if (!cpu_base->softirq_activated) {
 		soft = __hrtimer_get_next_event(cpu_base, HRTIMER_ACTIVE_SOFT);
 		/*
@@ -649,6 +668,7 @@ static ktime_t hrtimer_update_next_event(struct hrtimer_cpu_base *cpu_base)
 	 * If a softirq timer is expiring first, update cpu_base->next_timer
 	 * and program the hardware with the soft expiry time.
 	 */
+	/* HARD와 SOFT 중 더 먼저 도래하는 시각을 하드웨어 알람(expires_next)으로 선택 */
 	if (expires_next > soft) {
 		cpu_base->next_timer = cpu_base->softirq_next_timer;
 		expires_next = soft;
@@ -1215,6 +1235,12 @@ static inline ktime_t hrtimer_update_lowres(struct hrtimer *timer, ktime_t tim,
 	return tim;
 }
 
+/*
+ * [SOFT 타이머 처리 완료 후 다음 SOFT 알람 재반영]
+ * hrtimer_run_softirq()가 softirq_activated를 0으로 내린 직후 호출된다.
+ * 남은 SOFT 타이머 중 가장 빠른 만료 시각을 다시 계산해 softirq_expires_next를 갱신하고,
+ * 필요 시 하드웨어 타이머까지 재프로그래밍하여 무시했던 SOFT 베이스를 다시 알람에 편입한다.
+ */
 static void
 hrtimer_update_softirq_timer(struct hrtimer_cpu_base *cpu_base, bool reprogram)
 {
@@ -1643,7 +1669,7 @@ ktime_t hrtimer_cb_get_time(const struct hrtimer *timer)
 EXPORT_SYMBOL_GPL(hrtimer_cb_get_time);
 
 /*
- * [Day 1 핵심 함수: __hrtimer_setup — HARD vs SOFT 베이스 분류 지점]
+ * [핵심 함수: __hrtimer_setup — HARD vs SOFT 베이스 분류 지점]
  * Linux 6.18에서 모든 hrtimer 초기화(hrtimer_setup, hrtimer_setup_on_stack,
  * __hrtimer_setup_sleeper)가 최종 통과하는 단일 진입점이다.
  *
@@ -1791,6 +1817,21 @@ EXPORT_SYMBOL_GPL(hrtimer_active);
  * __run_hrtimer() invocations.
  */
 
+/*
+ * [공통 만료 콜백 실행 엔진 — HARD와 SOFT가 같은 함수를 공유하는 핵심 원리]
+ * __hrtimer_run_queues()로부터 cpu_base->lock(raw_spinlock_t)을 잡은 상태로 호출된다.
+ *
+ * 콜백 fn(timer) 실행 직전 반드시 cpu_base->lock을 푸는 3가지 이유:
+ *   1. 콜백 안에서 hrtimer_start()/cancel()을 부를 때 cpu_base->lock 재획득 데드락 방지.
+ *   2. 콜백 실행 중 다른 CPU의 타이머 조작에 대한 lock 경합 최소화.
+ *   3. (PREEMPT_RT 결정적 이유) SOFT 콜백은 내부에서 sleeping spinlock_t를 잡을 수 있으므로
+ *      raw_spinlock_t를 쥔 채 호출하면 즉시 sleep-in-atomic 크래시가 발생한다.
+ *
+ * 특히 raw_spin_unlock_irqrestore(&cpu_base->lock, flags)의 flags 덕분에:
+ *   - HARD 경로(hrtimer_interrupt): 진입 시 이미 IRQ OFF였으므로 락을 풀어도 IRQ OFF/hardirq 유지.
+ *   - SOFT 경로(hrtimer_run_softirq, ktimers/%u): 진입 시 IRQ ON + 선점 가능 스레드였으므로
+ *     락을 푸는 순간 IRQ ON + 선점/슬립 가능 상태로 복원되어 일반 spin_lock_t 사용이 안전해진다.
+ */
 static void __run_hrtimer(struct hrtimer_cpu_base *cpu_base,
 			  struct hrtimer_clock_base *base,
 			  struct hrtimer *timer, ktime_t *now,
@@ -1803,6 +1844,7 @@ static void __run_hrtimer(struct hrtimer_cpu_base *cpu_base,
 	lockdep_assert_held(&cpu_base->lock);
 
 	debug_deactivate(timer);
+	/* 콜백 내부에서 timer를 free할 수 있도록 실행 중 상태를 timer->state가 아닌 base->running에 기록 */
 	base->running = timer;
 
 	/*
@@ -1812,6 +1854,7 @@ static void __run_hrtimer(struct hrtimer_cpu_base *cpu_base,
 	 * hrtimer_active() cannot observe base->running == NULL &&
 	 * timer->state == INACTIVE.
 	 */
+	/* hrtimer_active()가 'running==NULL && state==INACTIVE' False Negative를 보지 않도록 시퀀스 배리어 삽입 */
 	raw_write_seqcount_barrier(&base->seq);
 
 	__remove_hrtimer(timer, base, HRTIMER_STATE_INACTIVE, 0);
@@ -1830,6 +1873,7 @@ static void __run_hrtimer(struct hrtimer_cpu_base *cpu_base,
 	 * protected against migration to a different CPU even if the lock
 	 * is dropped.
 	 */
+	/* ★ cpu_base->lock(raw_spinlock_t) 해제 + 진입 전 flags 복원 (SOFT 경로는 여기서 IRQ ON + 선점 가능!) */
 	raw_spin_unlock_irqrestore(&cpu_base->lock, flags);
 	trace_hrtimer_expire_entry(timer, now);
 	expires_in_hardirq = lockdep_hrtimer_enter(timer);
@@ -1838,6 +1882,7 @@ static void __run_hrtimer(struct hrtimer_cpu_base *cpu_base,
 
 	lockdep_hrtimer_exit(expires_in_hardirq);
 	trace_hrtimer_expire_exit(timer);
+	/* 다음 타이머 처리 및 재등록을 위해 다시 cpu_base->lock 획득 */
 	raw_spin_lock_irq(&cpu_base->lock);
 
 	/*
@@ -1849,6 +1894,7 @@ static void __run_hrtimer(struct hrtimer_cpu_base *cpu_base,
 	 * hrtimer_start_range_ns() can have popped in and enqueued the timer
 	 * for us already.
 	 */
+	/* 콜백이 HRTIMER_RESTART를 반환했고 락 해제 사이 타 경로가 이미 재등록하지 않았다면 재삽입 */
 	if (restart != HRTIMER_NORESTART &&
 	    !(timer->state & HRTIMER_STATE_ENQUEUED))
 		enqueue_hrtimer(timer, base, HRTIMER_MODE_ABS);
@@ -1866,6 +1912,12 @@ static void __run_hrtimer(struct hrtimer_cpu_base *cpu_base,
 	base->running = NULL;
 }
 
+/*
+ * [active_mask(HARD 또는 SOFT)에 해당하는 베이스들만 순회하며 만료 타이머 실행]
+ * - hrtimer_interrupt()에서는 active_mask = HRTIMER_ACTIVE_HARD (0x0F, 0..3번 베이스)
+ * - hrtimer_run_softirq()에서는 active_mask = HRTIMER_ACTIVE_SOFT (0xF0, 4..7번 베이스)
+ * 각 베이스의 RB-tree leftmost 노드(timerqueue_getnext)가 basenow 이하이면 차례로 __run_hrtimer() 호출.
+ */
 static void __hrtimer_run_queues(struct hrtimer_cpu_base *cpu_base, ktime_t now,
 				 unsigned long flags, unsigned int active_mask)
 {
@@ -1895,6 +1947,7 @@ static void __hrtimer_run_queues(struct hrtimer_cpu_base *cpu_base, ktime_t now,
 			 * are right-of a not yet expired timer, because that
 			 * timer will have to trigger a wakeup anyway.
 			 */
+			/* RB-tree는 만료 시각 오름차순이므로 첫 노드가 미도래면 이 베이스 순회 즉시 종료 */
 			if (basenow < hrtimer_get_softexpires_tv64(timer))
 				break;
 
@@ -1905,6 +1958,17 @@ static void __hrtimer_run_queues(struct hrtimer_cpu_base *cpu_base, ktime_t now,
 	}
 }
 
+/*
+ * [SOFT hrtimer 만료 실행 진입점 — HRTIMER_SOFTIRQ 핸들러]
+ * Non-RT에서는 __do_softirq() / ksoftirqd/%u에서,
+ * PREEMPT_RT에서는 ktimers/%u 전용 스레드(SCHED_FIFO prio 1)의 run_ktimerd()에서 실행된다.
+ *
+ * 실행 순서:
+ *   1. (RT) softirq_expiry_lock(spinlock_t) 획득 (hrtimer_cancel PI 동기화용)
+ *   2. cpu_base->lock(raw_spinlock_t) 획득 (이 시점 flags에는 IRQ ON 상태가 저장됨!)
+ *   3. HRTIMER_ACTIVE_SOFT(4..7번 베이스)만 실행 (개별 콜백 직전 cpu_base->lock 해제 -> 선점/슬립 OK)
+ *   4. softirq_activated = 0 해제 + hrtimer_update_softirq_timer()로 남은 다음 SOFT 알람 재등록
+ */
 static __latent_entropy void hrtimer_run_softirq(void)
 {
 	struct hrtimer_cpu_base *cpu_base = this_cpu_ptr(&hrtimer_bases);
@@ -1917,6 +1981,7 @@ static __latent_entropy void hrtimer_run_softirq(void)
 	now = hrtimer_update_base(cpu_base);
 	__hrtimer_run_queues(cpu_base, now, flags, HRTIMER_ACTIVE_SOFT);
 
+	/* SOFT 만료 처리가 끝났으므로 핸드셰이크 도장을 내리고 다음 SOFT 타이머를 하드웨어 알람에 재편입 */
 	cpu_base->softirq_activated = 0;
 	hrtimer_update_softirq_timer(cpu_base, true);
 
@@ -1926,6 +1991,19 @@ static __latent_entropy void hrtimer_run_softirq(void)
 
 #ifdef CONFIG_HIGH_RES_TIMERS
 
+/*
+ * [하드웨어 타이머 인터럽트 진입점 — hardirq 컨텍스트 (IRQ OFF)]
+ * CPU의 고해상도 clock_event_device(예: Local APIC 타이머)가 만료되면 호출된다.
+ *
+ * PREEMPT_RT에서의 핵심 이중 처리:
+ *   1. SOFT 타이머 만료 도래 시: 직접 콜백을 돌리지 않고 softirq_activated = 1 표시 후
+ *      raise_timer_softirq(HRTIMER_SOFTIRQ)만 호출 -> hardirq 종료(__irq_exit_rcu) 시
+ *      ktimers/%u(SCHED_FIFO prio 1)가 깨어나 선점 가능 상태로 처리한다.
+ *   2. HARD 타이머(HRTIMER_ACTIVE_HARD, 0..3): 스케줄러 틱, RT 태스크 sleeper 등
+ *      초저지연·초단시간 콜백만 이 hardirq 안에서 즉시 실행한다.
+ *   3. 다음 알람 계산 시 softirq_activated == 1이면 SOFT 베이스를 건너뛰어
+ *      아직 처리되지 않은 SOFT 타이머로 인한 무한 인터럽트 폭풍을 방지한다.
+ */
 /*
  * High resolution timer interrupt
  * Called with interrupts disabled
@@ -1941,6 +2019,7 @@ void hrtimer_interrupt(struct clock_event_device *dev)
 	cpu_base->nr_events++;
 	dev->next_event = KTIME_MAX;
 
+	/* hardirq이므로 반드시 sleeping 없는 raw_spin_lock_irqsave 사용 (flags에는 IRQ OFF 저장) */
 	raw_spin_lock_irqsave(&cpu_base->lock, flags);
 	entry_time = now = hrtimer_update_base(cpu_base);
 retry:
@@ -1954,15 +2033,25 @@ retry:
 	 */
 	cpu_base->expires_next = KTIME_MAX;
 
+	/*
+	 * [SOFT 타이머 위임 경로]
+	 * 최단 SOFT 만료 시각에 도달했다면 콜백을 여기서 실행하지 않고:
+	 *   1) softirq_expires_next = KTIME_MAX (재진입/retry 시 중복 raise 방지)
+	 *   2) softirq_activated = 1 (hrtimer_update_next_event에서 SOFT 베이스 무시 지시)
+	 *   3) raise_timer_softirq(HRTIMER_SOFTIRQ) -> PREEMPT_RT에서는 raise_ktimers_thread()로
+	 *      pending_timer_softirq 비트를 세워 __irq_exit_rcu()에서 ktimers/%u를 깨움
+	 */
 	if (!ktime_before(now, cpu_base->softirq_expires_next)) {
 		cpu_base->softirq_expires_next = KTIME_MAX;
 		cpu_base->softirq_activated = 1;
 		raise_timer_softirq(HRTIMER_SOFTIRQ);
 	}
 
+	/* [HARD 타이머 즉시 실행] 오직 0..3번 HARD 베이스만 hardirq 컨텍스트에서 직접 만료 */
 	__hrtimer_run_queues(cpu_base, now, flags, HRTIMER_ACTIVE_HARD);
 
 	/* Reevaluate the clock bases for the [soft] next expiry */
+	/* 다음 하드웨어 알람 시각 재계산 (softirq_activated == 1이면 SOFT 베이스는 건너뜀) */
 	expires_next = hrtimer_update_next_event(cpu_base);
 	/*
 	 * Store the new expiry value so the migration code can verify
@@ -1973,6 +2062,7 @@ retry:
 	raw_spin_unlock_irqrestore(&cpu_base->lock, flags);
 
 	/* Reprogramming necessary ? */
+	/* 다음 알람 시각이 아직 미래라면 하드웨어 타이머를 프로그래밍하고 정상 종료 */
 	if (!tick_program_event(expires_next, 0)) {
 		cpu_base->hang_detected = 0;
 		return;
@@ -1990,6 +2080,12 @@ retry:
 	 *
 	 * Acquire base lock for updating the offsets and retrieving
 	 * the current time.
+	 */
+	/*
+	 * [hardirq 무한 루프(hang) 방어]
+	 * HARD 콜백이 길어져 다음 타이머가 이미 만료된 경우 최대 3회까지만 retry하고,
+	 * 그래도 따라잡지 못하면 hang_detected=1을 세워 min(소요시간, 100ms)만큼
+	 * 알람을 강제로 미뤄 시스템이 회복할 시간을 확보한다.
 	 */
 	raw_spin_lock_irqsave(&cpu_base->lock, flags);
 	now = hrtimer_update_base(cpu_base);

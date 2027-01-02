@@ -245,7 +245,7 @@ DECLARE_PER_CPU(struct tick_device, tick_cpu_device);
  *   - Non-RT:     단순 cpu_relax()로 busy-wait (콜백이 다른 CPU hardirq에서 곧 끝나므로 안전)
  *   - PREEMPT_RT: 콜백이 같은 CPU의 선점당한 ktimers/%u에서 실행 중일 수 있으므로,
  *                 busy-wait 시 livelock이 발생한다. 대신 softirq_expiry_lock(rt_mutex)에
- *                 블로킹 대기하여 PI로 ktimers/%u를 밀어준다. (상세 분석: Day 3)
+ *                 블로킹 대기하여 PI로 ktimers/%u를 밀어준다.
  */
 #ifdef CONFIG_PREEMPT_RT
 void hrtimer_cancel_wait_running(const struct hrtimer *timer);
